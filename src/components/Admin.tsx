@@ -9,11 +9,16 @@ import {
     onSnapshot,
     query,
     serverTimestamp,
+    setDoc,
     updateDoc,
     where,
 } from "firebase/firestore";
 import { db } from "../firebase/firebase";
-import { NewOrderAlert, type AlertOrder } from "./Neworderalert";
+import {
+    NewOrderAlert,
+    CancelReasonForm,
+    type AlertOrder,
+} from "./Neworderalert";
 import { BrandMark } from "./Brand";
 import { PortionEditor } from "./Portioneditor";
 import { CategoryField } from "./Categoryfield";
@@ -25,6 +30,13 @@ import {
     type UploadedImage,
 } from "../utils/foodImages";
 import { unlockAudio } from "../utils/alertSounds";
+import {
+    DEFAULT_OFFER,
+    offerHeadline,
+    offerRef,
+    parseOffer,
+    type Offer,
+} from "../utils/offer";
 import { t, globalCss, inr, emojiFor } from "../theme";
 
 /* =========================================================
@@ -68,23 +80,31 @@ type Order = {
     userName?: string;
     customer?: Customer;
     items: OrderItem[];
+    /* Before any discount. Older orders won't have it. */
+    subtotal?: number;
+    discount?: number;
+    offerLabel?: string;
+    /* What the guest actually pays */
     total: number;
     status: string;
+    cancelReason?: string;
     createdAt?: { seconds: number; nanoseconds: number };
 };
 
-type OrderStatus = "Pending" | "Preparing" | "Ready" | "Delivered";
+type OrderStatus = "Pending" | "Preparing" | "Ready" | "Delivered" | "Cancelled";
 
 type Toast = { message: string; tone: "success" | "error" };
 
-type Tab = "menu" | "orders";
+type Tab = "menu" | "orders" | "offers";
 
-const ORDER_STATUSES: OrderStatus[] = [
-    "Pending",
-    "Preparing",
-    "Ready",
-    "Delivered",
-];
+/* The happy path an order moves along. "Mark next" follows this. */
+const ORDER_FLOW: OrderStatus[] = ["Pending", "Preparing", "Ready", "Delivered"];
+
+/* Everything a status can be, for filters and the dropdown */
+const ORDER_STATUSES: OrderStatus[] = [...ORDER_FLOW, "Cancelled"];
+
+const isClosed = (status: string): boolean =>
+    status === "Delivered" || status === "Cancelled";
 
 /* =========================================================
    ADMIN
@@ -123,10 +143,23 @@ function Admin() {
     const [loadingFoods, setLoadingFoods] = useState(true);
     const [loadingOrders, setLoadingOrders] = useState(true);
 
+    /* ---- offer (the discount guests see) ---- */
+    const [offer, setOffer] = useState<Offer>(DEFAULT_OFFER);
+    const [offerDraft, setOfferDraft] = useState({
+        enabled: false,
+        percent: "10",
+        label: "",
+        minOrder: "",
+    });
+    const [offerDirty, setOfferDirty] = useState(false);
+    const [savingOffer, setSavingOffer] = useState(false);
+
     /* ---- tab, kept in the URL so a refresh stays put ---- */
     const [searchParams, setSearchParams] = useSearchParams();
 
-    const tab: Tab = searchParams.get("tab") === "orders" ? "orders" : "menu";
+    const tabParam = searchParams.get("tab");
+    const tab: Tab =
+        tabParam === "orders" ? "orders" : tabParam === "offers" ? "offers" : "menu";
 
     const setTab = useCallback(
         (next: Tab) => {
@@ -147,6 +180,15 @@ function Admin() {
     const [pendingDelete, setPendingDelete] = useState<Food | null>(null);
     const [deleting, setDeleting] = useState(false);
     const [toast, setToast] = useState<Toast | null>(null);
+
+    /* Cancel requested from the order queue (the popup has its
+       own inline form). Holds the order until a reason is given. */
+    const [pendingCancel, setPendingCancel] = useState<Order | null>(null);
+    const [cancelling, setCancelling] = useState(false);
+
+    /* Orders the staff muted from the popup. They stay Pending in
+       the queue; they just stop ringing. Per device, not saved. */
+    const [mutedIds, setMutedIds] = useState<Set<string>>(() => new Set());
 
     /* ---- sound preferences, persisted per device ---- */
     const [soundEnabled, setSoundEnabled] = useState(
@@ -279,8 +321,15 @@ function Admin() {
                         userName: raw.userName ? String(raw.userName) : undefined,
                         customer: (raw.customer as Customer | undefined) ?? undefined,
                         items,
+                        subtotal:
+                            raw.subtotal !== undefined ? Number(raw.subtotal) : undefined,
+                        discount: raw.discount ? Number(raw.discount) : undefined,
+                        offerLabel: raw.offerLabel ? String(raw.offerLabel) : undefined,
                         total: Number(raw.total || 0),
                         status: String(raw.status || "Pending"),
+                        cancelReason: raw.cancelReason
+                            ? String(raw.cancelReason)
+                            : undefined,
                         createdAt: raw.createdAt
                             ? {
                                 seconds: Number(raw.createdAt.seconds || 0),
@@ -305,6 +354,45 @@ function Admin() {
 
         return () => unsubscribe();
     }, []);
+
+    /* The live offer. The draft only follows it until you start
+       editing, so a colleague saving on another device doesn't
+       wipe what you're typing. */
+    useEffect(() => {
+        const unsubscribe = onSnapshot(
+            offerRef(),
+            (snapshot) => {
+                const next = parseOffer(snapshot.data());
+                setOffer(next);
+
+                if (!offerDirty) {
+                    setOfferDraft({
+                        enabled: next.enabled,
+                        percent: String(next.percent),
+                        label: next.label,
+                        minOrder: next.minOrder ? String(next.minOrder) : "",
+                    });
+                }
+            },
+            (error) => console.error("Error loading offer:", error),
+        );
+
+        return () => unsubscribe();
+    }, [offerDirty]);
+
+    /* Once a muted order leaves Pending there's nothing left to
+       mute — drop the id so the set doesn't grow forever. */
+    useEffect(() => {
+        setMutedIds((current) => {
+            const stillPending = new Set(
+                orders.filter((o) => o.status === "Pending").map((o) => o.id),
+            );
+
+            const next = new Set([...current].filter((id) => stillPending.has(id)));
+
+            return next.size === current.size ? current : next;
+        });
+    }, [orders]);
 
     /* =======================================================
        DERIVED
@@ -363,7 +451,7 @@ function Admin() {
         if (orderFilter === "All") return orders;
 
         if (orderFilter === "Active") {
-            return orders.filter((o) => o.status !== "Delivered");
+            return orders.filter((o) => !isClosed(o.status));
         }
 
         return orders.filter((o) => o.status === orderFilter);
@@ -371,9 +459,11 @@ function Admin() {
 
     const availableCount = foods.filter((f) => f.available).length;
 
-    const activeOrders = orders.filter((o) => o.status !== "Delivered").length;
+    const activeOrders = orders.filter((o) => !isClosed(o.status)).length;
 
     const deliveredOrders = orders.filter((o) => o.status === "Delivered").length;
+
+    const cancelledOrders = orders.filter((o) => o.status === "Cancelled").length;
 
     /* Revenue counts delivered orders only — billing for food that
        never left the kitchen inflates the number. */
@@ -381,21 +471,26 @@ function Admin() {
         .filter((o) => o.status === "Delivered")
         .reduce((sum, o) => sum + Number(o.total || 0), 0);
 
-    /* Every unaccepted order raises the alert, whenever it arrived.
-       Pending means nobody has acknowledged it yet. */
+    /* Every unaccepted, unmuted order raises the alert, whenever it
+       arrived. Pending means nobody has acknowledged it yet. */
     const pendingAlerts: AlertOrder[] = useMemo(
         () =>
             orders
-                .filter((order) => order.status === "Pending")
+                .filter((order) => order.status === "Pending" && !mutedIds.has(order.id))
                 .map((order) => ({
                     id: order.id,
                     userName: order.customer?.name || order.userName,
                     total: order.total,
+                    discount: order.discount,
                     items: order.items,
                     customer: order.customer,
                 })),
-        [orders],
+        [orders, mutedIds],
     );
+
+    const mutedCount = orders.filter(
+        (o) => o.status === "Pending" && mutedIds.has(o.id),
+    ).length;
 
     /* =======================================================
        CATEGORIES
@@ -421,6 +516,66 @@ function Admin() {
         if (selectedCategory === categoryName) setSelectedCategory("All");
 
         showToast(`Category "${categoryName}" removed.`);
+    };
+
+    /* =======================================================
+       OFFER
+    ======================================================= */
+
+    const editOffer = (patch: Partial<typeof offerDraft>) => {
+        setOfferDirty(true);
+        setOfferDraft((current) => ({ ...current, ...patch }));
+    };
+
+    const saveOffer = async (): Promise<void> => {
+        const percent = Number(offerDraft.percent);
+        const minOrder = Number(offerDraft.minOrder || 0);
+
+        if (offerDraft.enabled && (!Number.isFinite(percent) || percent <= 0 || percent > 100)) {
+            showToast("Discount must be between 1 and 100 percent.", "error");
+            return;
+        }
+
+        if (!Number.isFinite(minOrder) || minOrder < 0) {
+            showToast("Minimum order can't be negative.", "error");
+            return;
+        }
+
+        setSavingOffer(true);
+
+        try {
+            await setDoc(
+                offerRef(),
+                {
+                    enabled: offerDraft.enabled,
+                    percent: Number.isFinite(percent) ? percent : 0,
+                    label: offerDraft.label.trim(),
+                    minOrder,
+                    updatedAt: serverTimestamp(),
+                },
+                { merge: true },
+            );
+
+            setOfferDirty(false);
+            showToast(
+                offerDraft.enabled
+                    ? `Offer is live: ${percent}% off.`
+                    : "Offer switched off.",
+            );
+        } catch (error) {
+            console.error("Error saving offer:", error);
+            showToast("Couldn't save the offer.", "error");
+        } finally {
+            setSavingOffer(false);
+        }
+    };
+
+    /* Preview of what the guest banner will say, from the draft */
+    const draftOffer: Offer = {
+        enabled: offerDraft.enabled,
+        percent: Number(offerDraft.percent) || 0,
+        label: offerDraft.label.trim(),
+        minOrder: Number(offerDraft.minOrder) || 0,
     };
 
     /* =======================================================
@@ -452,6 +607,64 @@ function Admin() {
         },
         [updateOrderStatus],
     );
+
+    /* Cancelling always carries a reason — it's the message the
+       guest reads, so an empty one would just look like a fault. */
+    const cancelOrder = useCallback(
+        async (orderId: string, reason: string): Promise<void> => {
+            setUpdatingOrder(orderId);
+
+            try {
+                await updateDoc(doc(db, "orders", orderId), {
+                    status: "Cancelled",
+                    cancelReason: reason,
+                    cancelledAt: serverTimestamp(),
+                });
+
+                showToast(`Order #${orderId.slice(-6).toUpperCase()} cancelled.`);
+            } catch (error) {
+                console.error("Error cancelling order:", error);
+                showToast("Couldn't cancel the order.", "error");
+                throw error;
+            } finally {
+                setUpdatingOrder(null);
+            }
+        },
+        [showToast],
+    );
+
+    /* From the queue: the dropdown picked Cancelled, or the button
+       was pressed. Ask for the reason first. */
+    const requestCancel = useCallback((order: Order) => {
+        setPendingCancel(order);
+    }, []);
+
+    const confirmCancel = async (reason: string): Promise<void> => {
+        if (!pendingCancel) return;
+
+        setCancelling(true);
+
+        try {
+            await cancelOrder(pendingCancel.id, reason);
+            setPendingCancel(null);
+        } catch {
+            /* Toast already shown; keep the dialog open to retry */
+        } finally {
+            setCancelling(false);
+        }
+    };
+
+    const muteOrder = useCallback((orderId: string) => {
+        setMutedIds((current) => new Set(current).add(orderId));
+    }, []);
+
+    const unmuteOrder = (orderId: string) => {
+        setMutedIds((current) => {
+            const next = new Set(current);
+            next.delete(orderId);
+            return next;
+        });
+    };
 
     /* =======================================================
        IMAGE
@@ -754,6 +967,29 @@ function Admin() {
                     </div>
                 )}
 
+                {/* ---- Muted orders are easy to forget ---- */}
+
+                {mutedCount > 0 && (
+                    <div style={s.mutedBanner}>
+                        <span>
+                            🔕 {mutedCount} muted {mutedCount === 1 ? "order is" : "orders are"}{" "}
+                            still waiting to be accepted.
+                        </span>
+
+                        <button
+                            type="button"
+                            className="btn"
+                            onClick={() => {
+                                setOrderFilter("Pending");
+                                setTab("orders");
+                            }}
+                            style={s.mutedButton}
+                        >
+                            Show them
+                        </button>
+                    </div>
+                )}
+
                 {/* ================= TITLE ================= */}
 
                 <div style={s.pageHead}>
@@ -783,7 +1019,7 @@ function Admin() {
                     <Stat
                         label="Delivered"
                         value={String(deliveredOrders)}
-                        note={`${orders.length} orders all time`}
+                        note={`${orders.length} all time · ${cancelledOrders} cancelled`}
                     />
                     <Stat
                         label="Revenue"
@@ -807,6 +1043,12 @@ function Admin() {
                         label="Orders"
                         count={activeOrders}
                         urgent={activeOrders > 0}
+                    />
+                    <TabButton
+                        active={tab === "offers"}
+                        onClick={() => setTab("offers")}
+                        label="Offers"
+                        count={offer.enabled ? 1 : 0}
                     />
                 </div>
 
@@ -1242,12 +1484,188 @@ function Admin() {
                                         key={order.id}
                                         order={order}
                                         updating={updatingOrder === order.id}
+                                        muted={mutedIds.has(order.id)}
                                         onStatusChange={updateOrderStatus}
+                                        onRequestCancel={requestCancel}
+                                        onUnmute={unmuteOrder}
                                         formatDate={formatDate}
                                     />
                                 ))}
                             </div>
                         )}
+                    </section>
+                )}
+
+                {/* ================= OFFERS TAB ================= */}
+
+                {tab === "offers" && (
+                    <section style={s.panel}>
+                        <div style={s.panelHead}>
+                            <div>
+                                <h3 style={s.panelTitle}>Discount offer</h3>
+                                <p style={s.panelSub}>
+                                    Shown as a banner on the guest page and taken off the bill
+                                    automatically.
+                                </p>
+                            </div>
+
+                            <span
+                                style={{
+                                    ...s.availPill,
+                                    ...(offer.enabled ? s.availOn : s.availOff),
+                                }}
+                            >
+                                {offer.enabled
+                                    ? `● Live · ${offerHeadline(offer)}`
+                                    : "○ No offer running"}
+                            </span>
+                        </div>
+
+                        <div style={s.offerLayout}>
+                            <div>
+                                <Field label="Offer">
+                                    <button
+                                        type="button"
+                                        className="btn"
+                                        onClick={() => editOffer({ enabled: !offerDraft.enabled })}
+                                        style={{
+                                            ...s.toggle,
+                                            ...(offerDraft.enabled ? s.toggleOn : s.toggleOff),
+                                        }}
+                                    >
+                                        <span
+                                            style={{
+                                                ...s.toggleKnob,
+                                                background: offerDraft.enabled ? t.green : t.faint,
+                                            }}
+                                        />
+                                        {offerDraft.enabled
+                                            ? "Running — guests see the banner"
+                                            : "Off — nothing shown to guests"}
+                                    </button>
+                                </Field>
+
+                                <div className="form-grid" style={s.formGrid}>
+                                    <Field label="Discount">
+                                        <div style={s.priceWrap}>
+                                            <input
+                                                className="inp"
+                                                type="number"
+                                                min="1"
+                                                max="100"
+                                                value={offerDraft.percent}
+                                                onChange={(e) => editOffer({ percent: e.target.value })}
+                                                placeholder="10"
+                                                style={s.priceInput}
+                                            />
+                                            <span style={s.priceSuffix}>% off</span>
+                                        </div>
+                                    </Field>
+
+                                    <Field label="Minimum order (optional)">
+                                        <div style={s.priceWrap}>
+                                            <span style={s.priceSymbol}>₹</span>
+                                            <input
+                                                className="inp"
+                                                type="number"
+                                                min="0"
+                                                value={offerDraft.minOrder}
+                                                onChange={(e) => editOffer({ minOrder: e.target.value })}
+                                                placeholder="0 = every order"
+                                                style={s.priceInput}
+                                            />
+                                        </div>
+                                    </Field>
+                                </div>
+
+                                <Field label="Banner text (optional)">
+                                    <input
+                                        className="inp"
+                                        type="text"
+                                        maxLength={60}
+                                        value={offerDraft.label}
+                                        onChange={(e) => editOffer({ label: e.target.value })}
+                                        placeholder="Weekend special"
+                                        style={s.input}
+                                    />
+                                </Field>
+
+                                <div style={s.formActions}>
+                                    {offerDirty && (
+                                        <button
+                                            type="button"
+                                            className="btn btn-ghost"
+                                            onClick={() => {
+                                                setOfferDirty(false);
+                                                setOfferDraft({
+                                                    enabled: offer.enabled,
+                                                    percent: String(offer.percent),
+                                                    label: offer.label,
+                                                    minOrder: offer.minOrder ? String(offer.minOrder) : "",
+                                                });
+                                            }}
+                                            disabled={savingOffer}
+                                            style={s.secondaryButton}
+                                        >
+                                            Discard changes
+                                        </button>
+                                    )}
+
+                                    <button
+                                        type="button"
+                                        className="btn btn-primary"
+                                        onClick={() => void saveOffer()}
+                                        disabled={savingOffer || !offerDirty}
+                                        style={{
+                                            ...s.primaryButton,
+                                            opacity: offerDirty ? 1 : 0.55,
+                                        }}
+                                    >
+                                        {savingOffer ? (
+                                            <>
+                                                <span className="spin" style={s.btnSpinner} />
+                                                Saving…
+                                            </>
+                                        ) : (
+                                            "Save offer"
+                                        )}
+                                    </button>
+                                </div>
+                            </div>
+
+                            {/* ---- Live preview of the guest banner ---- */}
+                            <div>
+                                <span style={s.label}>What guests will see</span>
+
+                                {draftOffer.enabled && draftOffer.percent > 0 ? (
+                                    <div style={s.offerPreview}>
+                                        <span style={s.offerPreviewTag}>OFFER</span>
+                                        <div>
+                                            <strong style={s.offerPreviewHead}>
+                                                {offerHeadline(draftOffer)}
+                                            </strong>
+                                            <p style={s.offerPreviewSub}>
+                                                {draftOffer.label ||
+                                                    "Applied automatically at checkout — nothing to enter."}
+                                            </p>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div style={s.offerPreviewOff}>
+                                        No banner. Guests pay the menu price.
+                                    </div>
+                                )}
+
+                                <p style={s.offerExample}>
+                                    Example: a ₹500 tray
+                                    {draftOffer.enabled && draftOffer.percent > 0
+                                        ? draftOffer.minOrder > 500
+                                            ? ` is under the ₹${draftOffer.minOrder} minimum, so no discount.`
+                                            : ` becomes ${inr(500 - Math.round((500 * draftOffer.percent) / 100))}.`
+                                        : " stays ₹500."}
+                                </p>
+                            </div>
+                        </div>
                     </section>
                 )}
             </main>
@@ -1306,11 +1724,47 @@ function Admin() {
                 </div>
             )}
 
+            {/* ================= CANCEL FROM QUEUE ================= */}
+
+            {pendingCancel && (
+                <div
+                    style={{ ...s.backdrop, zIndex: 220 }}
+                    onClick={() => !cancelling && setPendingCancel(null)}
+                    role="presentation"
+                >
+                    <div
+                        className="fade-up"
+                        style={s.modal}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="cancel-title"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <h3 id="cancel-title" style={s.modalTitle}>
+                            Cancel order #{pendingCancel.id.slice(-6).toUpperCase()}?
+                        </h3>
+
+                        <p style={s.modalText}>
+                            {pendingCancel.customer?.name || pendingCancel.userName || "The guest"}{" "}
+                            will see the order marked cancelled with your reason.
+                        </p>
+
+                        <CancelReasonForm
+                            busy={cancelling}
+                            onSubmit={confirmCancel}
+                            onBack={() => setPendingCancel(null)}
+                        />
+                    </div>
+                </div>
+            )}
+
             {/* ================= NEW ORDER ALERT ================= */}
 
             <NewOrderAlert
                 orders={pendingAlerts}
                 onAccept={handleAcceptOrder}
+                onCancel={cancelOrder}
+                onMute={muteOrder}
                 soundEnabled={soundEnabled}
                 onToggleSound={(next) => {
                     setSoundEnabled(next);
@@ -1418,28 +1872,57 @@ function Field({
 function OrderRow({
     order,
     updating,
+    muted,
     onStatusChange,
+    onRequestCancel,
+    onUnmute,
     formatDate,
 }: {
     order: Order;
     updating: boolean;
+    muted: boolean;
     onStatusChange: (id: string, status: OrderStatus) => Promise<void>;
+    onRequestCancel: (order: Order) => void;
+    onUnmute: (id: string) => void;
     formatDate: (ts: Order["createdAt"]) => string;
 }) {
     const status = order.status as OrderStatus;
-    const index = ORDER_STATUSES.indexOf(status);
+    const index = ORDER_FLOW.indexOf(status);
     const next =
-        index >= 0 && index < ORDER_STATUSES.length - 1
-            ? ORDER_STATUSES[index + 1]
-            : null;
+        index >= 0 && index < ORDER_FLOW.length - 1 ? ORDER_FLOW[index + 1] : null;
+
+    const cancelled = status === "Cancelled";
+
+    /* Cancelling goes through the reason dialog; anything else
+       is a plain status write. */
+    const handleSelect = (value: OrderStatus) => {
+        if (value === "Cancelled") {
+            onRequestCancel(order);
+            return;
+        }
+
+        void onStatusChange(order.id, value);
+    };
 
     return (
-        <article style={s.orderCard}>
+        <article style={{ ...s.orderCard, ...(cancelled ? s.orderCardCancelled : {}) }}>
             <div style={s.orderTop}>
                 <div style={{ minWidth: 0 }}>
                     <div style={s.orderMeta}>
                         <span style={s.orderNo}>#{order.id.slice(-6).toUpperCase()}</span>
                         <span style={s.orderDate}>{formatDate(order.createdAt)}</span>
+
+                        {muted && (
+                            <button
+                                type="button"
+                                className="btn"
+                                onClick={() => onUnmute(order.id)}
+                                title="Bring the alert back"
+                                style={s.mutedPill}
+                            >
+                                🔕 Muted · unmute
+                            </button>
+                        )}
                     </div>
 
                     <h4 style={s.orderGuest}>
@@ -1458,37 +1941,72 @@ function OrderRow({
                 <div style={s.orderRight}>
                     <strong style={s.orderAmount}>{inr(order.total)}</strong>
 
-                    <div style={s.orderControls}>
-                        {next && (
-                            <button
-                                type="button"
-                                className="btn btn-brass"
-                                disabled={updating}
-                                onClick={() => onStatusChange(order.id, next)}
-                                style={s.advanceButton}
-                            >
-                                {updating ? "…" : `Mark ${next}`}
-                            </button>
-                        )}
+                    {order.discount ? (
+                        <span style={s.orderDiscount}>
+                            {inr(order.subtotal ?? order.total + order.discount)} −{" "}
+                            {inr(order.discount)}
+                            {order.offerLabel ? ` (${order.offerLabel})` : " discount"}
+                        </span>
+                    ) : null}
 
-                        <select
-                            className="inp"
-                            value={status}
-                            disabled={updating}
-                            onChange={(e) =>
-                                void onStatusChange(order.id, e.target.value as OrderStatus)
-                            }
-                            style={{ ...s.statusSelect, ...statusTone(status) }}
-                        >
-                            {ORDER_STATUSES.map((o) => (
-                                <option key={o} value={o}>
-                                    {o}
-                                </option>
-                            ))}
-                        </select>
-                    </div>
+                    {!cancelled && (
+                        <div style={s.orderControls}>
+                            {next && (
+                                <button
+                                    type="button"
+                                    className="btn btn-brass"
+                                    disabled={updating}
+                                    onClick={() => onStatusChange(order.id, next)}
+                                    style={s.advanceButton}
+                                >
+                                    {updating ? "…" : `Mark ${next}`}
+                                </button>
+                            )}
+
+                            <select
+                                className="inp"
+                                value={status}
+                                disabled={updating}
+                                onChange={(e) => handleSelect(e.target.value as OrderStatus)}
+                                style={{ ...s.statusSelect, ...statusTone(status) }}
+                            >
+                                {ORDER_STATUSES.map((o) => (
+                                    <option key={o} value={o}>
+                                        {o}
+                                    </option>
+                                ))}
+                            </select>
+
+                            {status !== "Delivered" && (
+                                <button
+                                    type="button"
+                                    className="btn"
+                                    disabled={updating}
+                                    onClick={() => onRequestCancel(order)}
+                                    style={s.cancelRowButton}
+                                >
+                                    Cancel
+                                </button>
+                            )}
+                        </div>
+                    )}
+
+                    {cancelled && (
+                        <span style={{ ...s.statusSelect, ...statusTone(status) }}>
+                            Cancelled
+                        </span>
+                    )}
                 </div>
             </div>
+
+            {cancelled && (
+                <div style={s.cancelBox}>
+                    <span style={s.cancelLabel}>REASON SENT TO GUEST</span>
+                    <p style={s.cancelText}>
+                        {order.cancelReason || "No reason was recorded."}
+                    </p>
+                </div>
+            )}
 
             {/* Delivery address — the kitchen can't send it anywhere without this */}
             {order.customer?.address && (
@@ -1572,6 +2090,8 @@ function statusTone(status: OrderStatus): React.CSSProperties {
             return { background: t.greenSoft, color: t.green, borderColor: "#CDE3D7" };
         case "Delivered":
             return { background: "#EDEFEC", color: t.muted, borderColor: t.line };
+        case "Cancelled":
+            return { background: t.redSoft, color: t.red, borderColor: "#EBD3D0" };
         default:
             return { background: t.amberSoft, color: t.amber, borderColor: "#EEDCB8" };
     }
@@ -1693,6 +2213,31 @@ const s: Record<string, React.CSSProperties> = {
         padding: "8px 15px",
         borderRadius: 9,
         background: t.brass,
+        color: "#fff",
+        fontSize: 12,
+        whiteSpace: "nowrap",
+    },
+
+    mutedBanner: {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 14,
+        flexWrap: "wrap",
+        padding: "12px 16px",
+        marginBottom: 22,
+        borderRadius: 12,
+        background: t.surface,
+        border: `1px solid ${t.line}`,
+        color: t.muted,
+        fontSize: 12.5,
+        lineHeight: 1.5,
+    },
+
+    mutedButton: {
+        padding: "8px 15px",
+        borderRadius: 9,
+        background: t.ink,
         color: "#fff",
         fontSize: 12,
         whiteSpace: "nowrap",
@@ -1900,6 +2445,13 @@ const s: Record<string, React.CSSProperties> = {
         fontSize: 13.5,
     },
 
+    priceSuffix: {
+        paddingRight: 13,
+        color: t.faint,
+        fontSize: 13.5,
+        whiteSpace: "nowrap",
+    },
+
     priceInput: {
         width: "100%",
         border: "none",
@@ -1920,6 +2472,66 @@ const s: Record<string, React.CSSProperties> = {
         resize: "vertical",
         fontFamily: "inherit",
         color: t.text,
+    },
+
+    /* ---------- Offer ---------- */
+
+    offerLayout: {
+        display: "grid",
+        gridTemplateColumns: "minmax(0, 1.4fr) minmax(0, 1fr)",
+        gap: 28,
+        alignItems: "start",
+    },
+
+    offerPreview: {
+        display: "flex",
+        alignItems: "center",
+        gap: 14,
+        padding: "14px 16px",
+        borderRadius: 12,
+        background: t.ink,
+        color: "#fff",
+    },
+
+    offerPreviewTag: {
+        padding: "4px 8px",
+        borderRadius: 6,
+        background: t.brass,
+        color: "#fff",
+        fontSize: 9.5,
+        fontWeight: 800,
+        letterSpacing: "0.16em",
+        flexShrink: 0,
+    },
+
+    offerPreviewHead: {
+        display: "block",
+        fontFamily: t.display,
+        fontWeight: 400,
+        fontSize: 18,
+        lineHeight: 1.2,
+    },
+
+    offerPreviewSub: {
+        margin: "3px 0 0",
+        fontSize: 11.5,
+        color: "rgba(255,255,255,.62)",
+    },
+
+    offerPreviewOff: {
+        padding: "16px",
+        borderRadius: 12,
+        border: `1px dashed ${t.line}`,
+        color: t.faint,
+        fontSize: 12.5,
+        textAlign: "center",
+    },
+
+    offerExample: {
+        margin: "12px 0 0",
+        fontSize: 12,
+        lineHeight: 1.55,
+        color: t.muted,
     },
 
     /* ---------- Image picker ---------- */
@@ -2185,6 +2797,8 @@ const s: Record<string, React.CSSProperties> = {
         background: t.surface,
     },
 
+    orderCardCancelled: { opacity: 0.85, borderColor: "#EBD3D0" },
+
     orderTop: {
         display: "flex",
         alignItems: "flex-start",
@@ -2193,7 +2807,7 @@ const s: Record<string, React.CSSProperties> = {
         flexWrap: "wrap",
     },
 
-    orderMeta: { display: "flex", alignItems: "center", gap: 9 },
+    orderMeta: { display: "flex", alignItems: "center", gap: 9, flexWrap: "wrap" },
 
     orderNo: {
         fontSize: 10.5,
@@ -2203,6 +2817,16 @@ const s: Record<string, React.CSSProperties> = {
     },
 
     orderDate: { fontSize: 10.5, color: t.faint },
+
+    mutedPill: {
+        padding: "2px 8px",
+        borderRadius: 6,
+        background: t.surfaceAlt,
+        border: `1px solid ${t.line}`,
+        color: t.muted,
+        fontSize: 9.5,
+        fontWeight: 700,
+    },
 
     orderGuest: {
         margin: "7px 0 3px",
@@ -2230,13 +2854,29 @@ const s: Record<string, React.CSSProperties> = {
 
     orderAmount: { fontFamily: t.display, fontSize: 21, color: t.ink },
 
-    orderControls: { display: "flex", alignItems: "center", gap: 8 },
+    orderDiscount: {
+        marginTop: -5,
+        fontSize: 10.5,
+        fontWeight: 600,
+        color: t.green,
+    },
+
+    orderControls: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" },
 
     advanceButton: {
         padding: "8px 13px",
         borderRadius: 9,
         background: t.brass,
         color: "#fff",
+        fontSize: 11.5,
+    },
+
+    cancelRowButton: {
+        padding: "8px 12px",
+        borderRadius: 9,
+        background: t.surface,
+        border: "1px solid #EBD3D0",
+        color: t.red,
         fontSize: 11.5,
     },
 
@@ -2247,6 +2887,30 @@ const s: Record<string, React.CSSProperties> = {
         fontSize: 11,
         fontWeight: 800,
         cursor: "pointer",
+    },
+
+    cancelBox: {
+        marginTop: 14,
+        padding: "11px 14px",
+        borderRadius: 10,
+        background: t.redSoft,
+        border: "1px solid #EBD3D0",
+    },
+
+    cancelLabel: {
+        display: "block",
+        marginBottom: 5,
+        fontSize: 9,
+        fontWeight: 800,
+        letterSpacing: "0.16em",
+        color: t.red,
+    },
+
+    cancelText: {
+        margin: 0,
+        fontSize: 12.5,
+        lineHeight: 1.55,
+        color: t.text,
     },
 
     deliveryBox: {
@@ -2338,6 +3002,7 @@ const s: Record<string, React.CSSProperties> = {
         display: "grid",
         placeItems: "center",
         padding: 20,
+        overflowY: "auto",
     },
 
     modal: {

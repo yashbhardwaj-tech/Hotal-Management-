@@ -5,13 +5,14 @@ import { t } from "../theme";
 
 /* =========================================================
    CONTACT
-   One place to change the number. WHATSAPP_URL is what the
+   One place to change the numbers. WHATSAPP_URL is what the
    QR encodes, so editing PHONE here regenerates the code —
    there is no image file to replace.
 ========================================================= */
 
 const EMAILS = ["theraoplace@gmail.com", "sumityadavgk@gmail.com"];
 const PHONE = "9521055957";
+const COMPLAINTS_PHONE = "9829303079";
 const COUNTRY_CODE = "91";
 
 const WHATSAPP_MESSAGE = "Hi, I need help with my order from Hotel Rao Place.";
@@ -19,6 +20,10 @@ const WHATSAPP_MESSAGE = "Hi, I need help with my order from Hotel Rao Place.";
 const WHATSAPP_URL = `https://wa.me/${COUNTRY_CODE}${PHONE}?text=${encodeURIComponent(
   WHATSAPP_MESSAGE,
 )}`;
+
+/* 98765 43210 reads easier than 9876543210 */
+const spaced = (digits: string): string =>
+  `${digits.slice(0, 5)} ${digits.slice(5)}`;
 
 export function Footer() {
   const isMobile = useIsMobile();
@@ -45,8 +50,19 @@ export function Footer() {
           ))}
 
           <a href={`tel:+${COUNTRY_CODE}${PHONE}`} style={s.phone}>
-            +{COUNTRY_CODE} {PHONE}
+            +{COUNTRY_CODE} {spaced(PHONE)}
           </a>
+
+          <span style={{ ...s.label, marginTop: 12 }}>Complaints</span>
+
+          <a href={`tel:+${COUNTRY_CODE}${COMPLAINTS_PHONE}`} style={s.phone}>
+            +{COUNTRY_CODE} {spaced(COMPLAINTS_PHONE)}
+          </a>
+
+          <p style={s.complaintNote}>
+            Wrong item, late delivery or anything else not right — call and
+            we'll sort it out.
+          </p>
         </div>
 
         {/* ---------- WhatsApp support ----------
@@ -176,6 +192,14 @@ const s: Record<string, CSSProperties> = {
     color: "#fff",
     textDecoration: "none",
     letterSpacing: "0.02em",
+  },
+
+  complaintNote: {
+    margin: "2px 0 0",
+    maxWidth: 240,
+    fontSize: 11,
+    lineHeight: 1.55,
+    color: "rgba(255,255,255,.5)",
   },
 
   qrRow: { display: "flex", alignItems: "center", gap: 14 },

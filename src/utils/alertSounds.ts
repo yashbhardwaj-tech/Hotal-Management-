@@ -5,15 +5,18 @@
    A two-tone doorbell, synthesised with WebAudio — no asset
    to ship, no 404 if a file moves, and it works offline.
 
-   Tuning lives in the two constants below.
+   Tuning lives in the constants below.
 ========================================================= */
 
 /** Loudness. 1 is the designed level; 5 is about as high as
     the compressor holds without the tone turning harsh. */
 const ALERT_VOLUME = 5;
 
-/** Seconds between repeats while an order sits unaccepted. */
-export const REPEAT_SECONDS = 5;
+/** Length of one ding-dong-ding-dong pattern. The last note
+    starts at 0.50s and rings for 0.42s, so a new pattern every
+    second lands just as the previous one fades — no gap, no
+    pile-up. */
+const PATTERN_SECONDS = 1.0;
 
 /* =========================================================
    CONTEXT
@@ -87,7 +90,7 @@ const tone = (
 };
 
 /* =========================================================
-   PLAY
+   PLAY — one pattern
 ========================================================= */
 
 export const playAlertSound = (): void => {
@@ -133,3 +136,37 @@ export const playAlertSound = (): void => {
     compressor.disconnect();
   }, 2000);
 };
+
+/* =========================================================
+   LOOP — rings back-to-back until stopped
+   Uses chained timeouts rather than setInterval so a slow
+   frame doesn't queue up several patterns at once.
+========================================================= */
+
+let loopTimer: number | undefined;
+let looping = false;
+
+const tick = (): void => {
+  if (!looping) return;
+
+  /* Silently no-ops until audio is unlocked, then starts
+     ringing on the next tick without anyone re-calling start. */
+  playAlertSound();
+
+  loopTimer = window.setTimeout(tick, PATTERN_SECONDS * 1000);
+};
+
+export const startAlertLoop = (): void => {
+  if (looping) return;
+
+  looping = true;
+  tick();
+};
+
+export const stopAlertLoop = (): void => {
+  looping = false;
+  window.clearTimeout(loopTimer);
+  loopTimer = undefined;
+};
+
+export const isAlertLooping = (): boolean => looping;

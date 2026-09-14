@@ -28,6 +28,15 @@ import {
   lineId,
   type Portion,
 } from "../utils/portions";
+import {
+  DEFAULT_OFFER,
+  discountFor,
+  offerApplies,
+  offerHeadline,
+  offerRef,
+  parseOffer,
+  type Offer,
+} from "../utils/offer";
 import { useIsMobile } from "../utils/useIsMobile";
 import { BrandMark } from "./Brand";
 import { Footer } from "./Footer";
@@ -85,8 +94,12 @@ type Order = {
   userName?: string;
   customer?: Customer;
   items: OrderItem[];
+  subtotal?: number;
+  discount?: number;
+  offerLabel?: string;
   total: number;
   status: string;
+  cancelReason?: string;
   createdAt?: FirestoreTimestamp;
 };
 
@@ -95,6 +108,8 @@ type ToastTone = "success" | "error";
 type Toast = { message: string; tone: ToastTone };
 type TimerId = ReturnType<typeof setTimeout>;
 
+/* The tracker steps. Cancelled sits outside the flow and gets
+   its own treatment on the card. */
 const ORDER_STATUSES: OrderStatus[] = [
   "Pending",
   "Preparing",
@@ -107,6 +122,15 @@ const emptyDetails: DeliveryDetails = {
   phone: "",
   address: "",
   landmark: "",
+};
+
+/* What the thank-you screen needs to say */
+type PlacedOrder = {
+  id: string;
+  total: number;
+  discount: number;
+  phone: string;
+  name: string;
 };
 
 /* =========================================================
@@ -122,6 +146,7 @@ function Dashboard() {
 
   const [foods, setFoods] = useState<Food[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [offer, setOffer] = useState<Offer>(DEFAULT_OFFER);
   const [cart, setCart] = useState<CartItem[]>(() => {
     try {
       const raw = localStorage.getItem("hk_cart");
@@ -147,6 +172,9 @@ function Dashboard() {
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [details, setDetails] = useState<DeliveryDetails>(emptyDetails);
   const [touched, setTouched] = useState<Record<string, boolean>>({});
+
+  /* Set right after a successful order; drives the thank-you */
+  const [placed, setPlaced] = useState<PlacedOrder | null>(null);
 
   const [toast, setToast] = useState<Toast | null>(null);
   const toastTimer = useRef<TimerId | undefined>(undefined);
@@ -215,6 +243,24 @@ function Dashboard() {
   }, [trayOpen]);
 
   /* =====================================================
+     OFFER — the discount the kitchen has switched on
+  ===================================================== */
+
+  useEffect(() => {
+    const unsubscribe = onSnapshot(
+      offerRef(),
+      (snapshot) => setOffer(parseOffer(snapshot.data())),
+      (error) => {
+        /* Missing rule or doc — guests just pay the menu price */
+        console.error("Error loading offer:", error);
+        setOffer(DEFAULT_OFFER);
+      },
+    );
+
+    return () => unsubscribe();
+  }, []);
+
+  /* =====================================================
      FOODS
   ===================================================== */
 
@@ -262,6 +308,10 @@ function Dashboard() {
      signed in and the guest id otherwise.
   ===================================================== */
 
+  /* Last seen status per order, so a cancellation arriving
+     while the guest is on the page gets a toast, not silence. */
+  const seenStatus = useRef<Map<string, string>>(new Map());
+
   useEffect(() => {
     const ordersQuery = query(
       collection(db, "orders"),
@@ -294,8 +344,15 @@ function Dashboard() {
             userName: raw.userName ? String(raw.userName) : undefined,
             customer: raw.customer as Customer | undefined,
             items,
+            subtotal:
+              raw.subtotal !== undefined ? Number(raw.subtotal) : undefined,
+            discount: raw.discount ? Number(raw.discount) : undefined,
+            offerLabel: raw.offerLabel ? String(raw.offerLabel) : undefined,
             total: Number(raw.total || 0),
             status: String(raw.status || "Pending"),
+            cancelReason: raw.cancelReason
+              ? String(raw.cancelReason)
+              : undefined,
             createdAt: raw.createdAt
               ? {
                 seconds: Number(raw.createdAt.seconds || 0),
@@ -309,6 +366,27 @@ function Dashboard() {
           (a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0),
         );
 
+        /* Only orders we've already seen once can "change" — the
+           first snapshot just fills the map. */
+        const first = seenStatus.current.size === 0 && data.length > 0;
+
+        data.forEach((order) => {
+          const before = seenStatus.current.get(order.id);
+
+          if (!first && before && before !== order.status) {
+            if (order.status === "Cancelled") {
+              showToast(
+                `Order #${order.id.slice(-6).toUpperCase()} was cancelled — see the note below.`,
+                "error",
+              );
+            } else if (order.status === "Ready") {
+              showToast("Your order is ready and on its way.");
+            }
+          }
+
+          seenStatus.current.set(order.id, order.status);
+        });
+
         setOrders(data);
         setLoadingOrders(false);
       },
@@ -319,7 +397,7 @@ function Dashboard() {
     );
 
     return () => unsubscribe();
-  }, [ownerId]);
+  }, [ownerId, showToast]);
 
   /* =====================================================
      DERIVED
@@ -363,13 +441,30 @@ function Dashboard() {
     0,
   );
 
-  const totalPrice = cart.reduce(
+  /* Subtotal → discount → total. The saved order carries all
+     three so the kitchen sees exactly what was charged. */
+  const subtotal = cart.reduce(
     (sum, item) => sum + Number(item.unitPrice || 0) * Number(item.quantity || 0),
     0,
   );
 
+  const discount = discountFor(offer, subtotal);
+  const totalPrice = subtotal - discount;
+
+  /* How far the tray is from the minimum, for the nudge line */
+  const shortBy =
+    offer.enabled && offer.minOrder > 0 && subtotal > 0 && subtotal < offer.minOrder
+      ? offer.minOrder - subtotal
+      : 0;
+
   const activeOrder = useMemo<Order | undefined>(
-    () => orders.find((order) => order.status && order.status !== "Delivered"),
+    () =>
+      orders.find(
+        (order) =>
+          order.status &&
+          order.status !== "Delivered" &&
+          order.status !== "Cancelled",
+      ),
     [orders],
   );
 
@@ -488,14 +583,17 @@ function Dashboard() {
     setPlacingOrder(true);
 
     try {
-      await addDoc(collection(db, "orders"), {
+      const phone = details.phone.replace(/\D/g, "");
+      const applied = offerApplies(offer, subtotal);
+
+      const ref = await addDoc(collection(db, "orders"), {
         ownerId,
         /* Present only when the person happens to be signed in */
         userId: user?.uid ?? null,
         userName: details.name.trim(),
         customer: {
           name: details.name.trim(),
-          phone: details.phone.replace(/\D/g, ""),
+          phone,
           address: details.address.trim(),
           landmark: details.landmark.trim(),
         },
@@ -506,6 +604,10 @@ function Dashboard() {
           quantity: Number(item.quantity || 1),
           portion: item.portionLabel ?? null,
         })),
+        subtotal,
+        discount,
+        offerPercent: applied ? offer.percent : null,
+        offerLabel: applied ? offer.label || `${offer.percent}% off` : null,
         total: totalPrice,
         status: "Pending",
         createdAt: serverTimestamp(),
@@ -515,7 +617,13 @@ function Dashboard() {
 
       setCart([]);
       setCheckoutOpen(false);
-      showToast(`Order placed — ${inr(totalPrice)}. We're on it.`);
+      setPlaced({
+        id: ref.id,
+        total: totalPrice,
+        discount,
+        phone,
+        name: details.name.trim().split(" ")[0],
+      });
     } catch (error) {
       console.error("Error placing order:", error);
       showToast("Couldn't place the order. Try again.", "error");
@@ -680,6 +788,29 @@ function Dashboard() {
             )}
           </div>
         </div>
+
+        {/* ---- Offer strip: only when the kitchen has one running ---- */}
+
+        {offer.enabled && offer.percent > 0 && (
+          <div style={s.offerStrip}>
+            <div className="pad" style={s.offerInner}>
+              <span style={s.offerTag}>OFFER</span>
+
+              <span style={s.offerText}>
+                <strong style={s.offerHead}>{offerHeadline(offer)}</strong>
+                {offer.label && (
+                  <span style={s.offerLabel}> · {offer.label}</span>
+                )}
+              </span>
+
+              <span style={s.offerNote}>
+                {shortBy > 0
+                  ? `Add ${inr(shortBy)} more to unlock it`
+                  : "Taken off your bill automatically"}
+              </span>
+            </div>
+          </div>
+        )}
       </header>
 
       <main className="pad" style={s.main}>
@@ -716,7 +847,10 @@ function Dashboard() {
               <strong style={s.heroStatusValue}>
                 {totalItems} {totalItems === 1 ? "item" : "items"}
               </strong>
-              <span style={s.heroStatusMeta}>{inr(totalPrice)}</span>
+              <span style={s.heroStatusMeta}>
+                {inr(totalPrice)}
+                {discount > 0 && ` after ${inr(discount)} off`}
+              </span>
             </div>
           )}
         </section>
@@ -869,7 +1003,11 @@ function Dashboard() {
               <TrayPanel
                 cart={cart}
                 totalItems={totalItems}
+                subtotal={subtotal}
+                discount={discount}
                 totalPrice={totalPrice}
+                offer={offer}
+                shortBy={shortBy}
                 onQuantity={setQuantity}
                 onRemove={removeItem}
                 onCheckout={openCheckout}
@@ -931,7 +1069,11 @@ function Dashboard() {
               <TrayPanel
                 cart={cart}
                 totalItems={totalItems}
+                subtotal={subtotal}
+                discount={discount}
                 totalPrice={totalPrice}
+                offer={offer}
+                shortBy={shortBy}
                 onQuantity={setQuantity}
                 onRemove={removeItem}
                 onCheckout={openCheckout}
@@ -1019,7 +1161,7 @@ function Dashboard() {
                 label="Phone number"
                 error={fieldError("phone")}
                 required
-                hint="We'll call if the driver can't find you"
+                hint="Our staff will call this number to confirm your order"
               >
                 <div
                   style={{
@@ -1086,9 +1228,17 @@ function Dashboard() {
               </Field>
 
               <div style={s.summaryBox}>
-                <span style={s.summaryLabel}>
-                  {totalItems} {totalItems === 1 ? "item" : "items"}
-                </span>
+                <div>
+                  <span style={s.summaryLabel}>
+                    {totalItems} {totalItems === 1 ? "item" : "items"}
+                  </span>
+
+                  {discount > 0 && (
+                    <span style={s.summaryDiscount}>
+                      {inr(subtotal)} − {inr(discount)} off
+                    </span>
+                  )}
+                </div>
 
                 <strong style={s.summaryTotal}>{inr(totalPrice)}</strong>
               </div>
@@ -1129,6 +1279,68 @@ function Dashboard() {
         </div>
       )}
 
+      {/* ================= THANK YOU ================= */}
+
+      {placed && (
+        <div
+          style={s.backdrop}
+          role="presentation"
+          onClick={() => setPlaced(null)}
+        >
+          <div
+            className="fade-up"
+            style={s.thanksCard}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="thanks-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div style={s.thanksMark}>✓</div>
+
+            <h3 id="thanks-title" style={s.thanksTitle}>
+              Thank you, {placed.name || "there"}.
+            </h3>
+
+            <p style={s.thanksText}>
+              Your order <strong>#{placed.id.slice(-6).toUpperCase()}</strong> has
+              reached the kitchen.
+            </p>
+
+            <div style={s.thanksCall}>
+              <span style={s.thanksCallIcon}>📞</span>
+
+              <p style={s.thanksCallText}>
+                Our staff will call you on{" "}
+                <strong>+91 {placed.phone.slice(0, 5)} {placed.phone.slice(5)}</strong>{" "}
+                within one minute to confirm your order. Please keep your phone
+                nearby.
+              </p>
+            </div>
+
+            <div style={s.thanksBill}>
+              <span>Amount to pay</span>
+              <strong style={s.thanksAmount}>{inr(placed.total)}</strong>
+            </div>
+
+            {placed.discount > 0 && (
+              <p style={s.thanksSaved}>
+                You saved {inr(placed.discount)} on this order.
+              </p>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setPlaced(null)}
+              style={s.thanksButton}
+              autoFocus
+            >
+              Track my order
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ================= TOAST ================= */}
 
       {toast && (
@@ -1157,7 +1369,11 @@ function Dashboard() {
 type TrayPanelProps = {
   cart: CartItem[];
   totalItems: number;
+  subtotal: number;
+  discount: number;
   totalPrice: number;
+  offer: Offer;
+  shortBy: number;
   onQuantity: (key: string, delta: number) => void;
   onRemove: (key: string) => void;
   onCheckout: () => void;
@@ -1168,7 +1384,11 @@ type TrayPanelProps = {
 function TrayPanel({
   cart,
   totalItems,
+  subtotal,
+  discount,
   totalPrice,
+  offer,
+  shortBy,
   onQuantity,
   onRemove,
   onCheckout,
@@ -1272,8 +1492,25 @@ function TrayPanel({
           <div style={s.bill}>
             <div style={s.billRow}>
               <span>Subtotal</span>
-              <strong style={{ color: t.text }}>{inr(totalPrice)}</strong>
+              <strong style={{ color: t.text }}>{inr(subtotal)}</strong>
             </div>
+
+            {discount > 0 && (
+              <div style={s.billRow}>
+                <span>
+                  {offer.label || `${offer.percent}% off`}
+                </span>
+                <strong style={{ color: t.green }}>− {inr(discount)}</strong>
+              </div>
+            )}
+
+            {shortBy > 0 && (
+              <div style={s.billRow}>
+                <span style={s.billNudge}>
+                  Add {inr(shortBy)} more for {offer.percent}% off
+                </span>
+              </div>
+            )}
 
             <div style={s.billRow}>
               <span>Delivery</span>
@@ -1285,7 +1522,11 @@ function TrayPanel({
             <div style={s.totalRow}>
               <div>
                 <span style={s.totalLabel}>Total</span>
-                <small style={s.totalSub}>All charges included</small>
+                <small style={s.totalSub}>
+                  {discount > 0
+                    ? `You save ${inr(discount)}`
+                    : "All charges included"}
+                </small>
               </div>
 
               <strong style={s.totalAmount}>{inr(totalPrice)}</strong>
@@ -1436,8 +1677,12 @@ type OrderCardProps = {
 };
 
 function OrderCard({ order, currentStep, formatDate }: OrderCardProps) {
+  const cancelled = order.status === "Cancelled";
+
   return (
-    <article style={s.orderCard}>
+    <article
+      style={{ ...s.orderCard, ...(cancelled ? s.orderCardCancelled : {}) }}
+    >
       <div style={s.orderTop}>
         <div>
           <div style={s.orderMeta}>
@@ -1446,12 +1691,35 @@ function OrderCard({ order, currentStep, formatDate }: OrderCardProps) {
           </div>
 
           <h3 style={s.orderTotal}>{inr(order.total)}</h3>
+
+          {order.discount ? (
+            <span style={s.orderSaved}>
+              {inr(order.discount)} off
+              {order.offerLabel ? ` · ${order.offerLabel}` : ""}
+            </span>
+          ) : null}
         </div>
 
         <span style={{ ...s.statusBadge, ...statusTone(order.status) }}>
           {order.status || "Pending"}
         </span>
       </div>
+
+      {/* The kitchen's message — the reason they couldn't take it */}
+      {cancelled && (
+        <div style={s.cancelNote}>
+          <span style={s.cancelNoteLabel}>A note from the kitchen</span>
+
+          <p style={s.cancelNoteText}>
+            {order.cancelReason ||
+              "We couldn't take this order. Please call us if you'd like to know more."}
+          </p>
+
+          <p style={s.cancelNoteFoot}>
+            Nothing has been charged. You're welcome to place a fresh order.
+          </p>
+        </div>
+      )}
 
       <div style={s.orderItems}>
         {(order.items || []).map((item, index) => (
@@ -1472,41 +1740,43 @@ function OrderCard({ order, currentStep, formatDate }: OrderCardProps) {
         ))}
       </div>
 
-      {order.customer?.address && (
+      {order.customer?.address && !cancelled && (
         <p style={s.orderAddress}>Delivering to {order.customer.address}</p>
       )}
 
-      <div style={s.track}>
-        {ORDER_STATUSES.map((status, index) => {
-          const done = index <= currentStep;
-          const last = index === ORDER_STATUSES.length - 1;
+      {!cancelled && (
+        <div style={s.track}>
+          {ORDER_STATUSES.map((status, index) => {
+            const done = index <= currentStep;
+            const last = index === ORDER_STATUSES.length - 1;
 
-          return (
-            <div key={status} style={s.trackSeg}>
-              <div style={s.trackStep}>
-                <div style={{ ...s.trackDot, ...(done ? s.trackDotOn : {}) }}>
-                  {done ? "✓" : index + 1}
+            return (
+              <div key={status} style={s.trackSeg}>
+                <div style={s.trackStep}>
+                  <div style={{ ...s.trackDot, ...(done ? s.trackDotOn : {}) }}>
+                    {done ? "✓" : index + 1}
+                  </div>
+
+                  <span
+                    style={{ ...s.trackLabel, ...(done ? s.trackLabelOn : {}) }}
+                  >
+                    {status}
+                  </span>
                 </div>
 
-                <span
-                  style={{ ...s.trackLabel, ...(done ? s.trackLabelOn : {}) }}
-                >
-                  {status}
-                </span>
+                {!last && (
+                  <div
+                    style={{
+                      ...s.trackLine,
+                      ...(index < currentStep ? s.trackLineOn : {}),
+                    }}
+                  />
+                )}
               </div>
-
-              {!last && (
-                <div
-                  style={{
-                    ...s.trackLine,
-                    ...(index < currentStep ? s.trackLineOn : {}),
-                  }}
-                />
-              )}
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
     </article>
   );
 }
@@ -1555,6 +1825,8 @@ function statusTone(status: string): CSSProperties {
       return { background: t.greenSoft, color: t.green };
     case "Delivered":
       return { background: "#EDEFEC", color: t.muted };
+    case "Cancelled":
+      return { background: t.redSoft, color: t.red };
     default:
       return { background: t.amberSoft, color: t.amber };
   }
@@ -1614,6 +1886,46 @@ const s: Record<string, CSSProperties> = {
   },
 
   headerRight: { display: "flex", alignItems: "center", gap: 10 },
+
+  /* ---------- Offer strip ---------- */
+
+  offerStrip: {
+    background: t.brass,
+    color: "#fff",
+    borderTop: `1px solid ${t.line}`,
+  },
+
+  offerInner: {
+    maxWidth: 1440,
+    margin: "0 auto",
+    padding: "9px 34px",
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+    flexWrap: "wrap",
+  },
+
+  offerTag: {
+    padding: "3px 8px",
+    borderRadius: 6,
+    background: "rgba(255,255,255,.18)",
+    fontSize: 9.5,
+    fontWeight: 800,
+    letterSpacing: "0.16em",
+    flexShrink: 0,
+  },
+
+  offerText: { fontSize: 13, minWidth: 0 },
+
+  offerHead: { fontWeight: 700 },
+
+  offerLabel: { color: "rgba(255,255,255,.85)" },
+
+  offerNote: {
+    marginLeft: "auto",
+    fontSize: 11.5,
+    color: "rgba(255,255,255,.82)",
+  },
 
   /* ---------- Mobile cart button ---------- */
 
@@ -1871,18 +2183,6 @@ const s: Record<string, CSSProperties> = {
     overflow: "hidden",
   },
 
-  foodPhotoBackdrop: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    width: "100%",
-    height: "100%",
-    objectFit: "cover",
-    filter: "blur(20px)",
-    transform: "scale(1.1)",
-    opacity: 0.25,
-  },
-
   foodPhoto: {
     position: "relative",
     display: "block",
@@ -2002,6 +2302,8 @@ const s: Record<string, CSSProperties> = {
     padding: 20,
   },
 
+  orderCardCancelled: { borderColor: "#EBD3D0" },
+
   orderTop: {
     display: "flex",
     justifyContent: "space-between",
@@ -2028,6 +2330,14 @@ const s: Record<string, CSSProperties> = {
     color: t.ink,
   },
 
+  orderSaved: {
+    display: "block",
+    marginTop: 3,
+    fontSize: 10.5,
+    fontWeight: 600,
+    color: t.green,
+  },
+
   statusBadge: {
     padding: "6px 12px",
     borderRadius: 20,
@@ -2035,6 +2345,38 @@ const s: Record<string, CSSProperties> = {
     fontWeight: 800,
     letterSpacing: "0.06em",
     textTransform: "uppercase",
+  },
+
+  cancelNote: {
+    marginTop: 16,
+    padding: "13px 15px",
+    borderRadius: 12,
+    background: t.redSoft,
+    border: "1px solid #EBD3D0",
+  },
+
+  cancelNoteLabel: {
+    display: "block",
+    marginBottom: 5,
+    fontSize: 10,
+    fontWeight: 800,
+    letterSpacing: "0.1em",
+    textTransform: "uppercase",
+    color: t.red,
+  },
+
+  cancelNoteText: {
+    margin: 0,
+    fontSize: 13.5,
+    lineHeight: 1.55,
+    color: t.ink,
+  },
+
+  cancelNoteFoot: {
+    margin: "8px 0 0",
+    fontSize: 11.5,
+    lineHeight: 1.5,
+    color: t.muted,
   },
 
   orderItems: {
@@ -2266,6 +2608,8 @@ const s: Record<string, CSSProperties> = {
     fontSize: 12.5,
     color: t.muted,
   },
+
+  billNudge: { fontSize: 11.5, color: t.brass, fontWeight: 600 },
 
   free: {
     fontSize: 10,
@@ -2506,7 +2850,15 @@ const s: Record<string, CSSProperties> = {
     border: `1px solid ${t.lineSoft}`,
   },
 
-  summaryLabel: { fontSize: 12, color: t.muted },
+  summaryLabel: { display: "block", fontSize: 12, color: t.muted },
+
+  summaryDiscount: {
+    display: "block",
+    marginTop: 2,
+    fontSize: 11,
+    fontWeight: 600,
+    color: t.green,
+  },
 
   summaryTotal: { fontFamily: t.display, fontSize: 20, color: t.ink },
 
@@ -2539,6 +2891,99 @@ const s: Record<string, CSSProperties> = {
     alignItems: "center",
     justifyContent: "center",
     gap: 9,
+  },
+
+  /* ---------- Thank you ---------- */
+
+  thanksCard: {
+    width: "100%",
+    maxWidth: 420,
+    padding: "30px 28px 24px",
+    background: t.surface,
+    borderRadius: t.rLg,
+    boxShadow: "0 24px 70px rgba(0,0,0,.3)",
+    textAlign: "center",
+  },
+
+  thanksMark: {
+    width: 62,
+    height: 62,
+    margin: "0 auto 16px",
+    borderRadius: "50%",
+    background: t.greenSoft,
+    color: t.green,
+    display: "grid",
+    placeItems: "center",
+    fontSize: 26,
+    fontWeight: 800,
+  },
+
+  thanksTitle: {
+    margin: "0 0 8px",
+    fontFamily: t.display,
+    fontWeight: 400,
+    fontSize: 26,
+    color: t.ink,
+  },
+
+  thanksText: {
+    margin: 0,
+    fontSize: 13.5,
+    lineHeight: 1.6,
+    color: t.muted,
+  },
+
+  thanksCall: {
+    display: "flex",
+    alignItems: "flex-start",
+    gap: 12,
+    marginTop: 20,
+    padding: "14px 16px",
+    borderRadius: 12,
+    background: t.brassSoft,
+    border: `1px solid ${t.lineSoft}`,
+    textAlign: "left",
+  },
+
+  thanksCallIcon: { fontSize: 20, lineHeight: 1.3, flexShrink: 0 },
+
+  thanksCallText: {
+    margin: 0,
+    fontSize: 13.5,
+    lineHeight: 1.6,
+    color: t.ink,
+  },
+
+  thanksBill: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 14,
+    padding: "12px 16px",
+    borderRadius: 12,
+    background: t.surfaceAlt,
+    border: `1px solid ${t.lineSoft}`,
+    fontSize: 12.5,
+    color: t.muted,
+  },
+
+  thanksAmount: { fontFamily: t.display, fontSize: 22, color: t.ink },
+
+  thanksSaved: {
+    margin: "10px 0 0",
+    fontSize: 12,
+    fontWeight: 600,
+    color: t.green,
+  },
+
+  thanksButton: {
+    width: "100%",
+    marginTop: 20,
+    padding: 15,
+    borderRadius: 12,
+    background: t.ink,
+    color: "#fff",
+    fontSize: 13.5,
   },
 
   /* ---------- Empty / toast ---------- */
