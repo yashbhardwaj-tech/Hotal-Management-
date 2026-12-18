@@ -1,32 +1,45 @@
-# React + TypeScript + Vite
+# Hotel Food Ordering Website
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+A live online food-ordering website built with **React**, **TypeScript** and **Firebase** — with a 100+ dish menu, search, cart, discounts, user login and an admin panel.
 
-Currently, two official plugins are available:
+**Live site:** https://ordering-website-364c9.web.app/
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Features
 
-## React Compiler
+- Menu of 100+ dishes with search
+- Shopping cart with discounts
+- User login with Firebase Authentication
+- Admin panel for managing the menu and orders
+- Responsive design for mobile and desktop
+- Deployed on Firebase Hosting, with Firebase as the database
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Tech stack
 
-## Expanding the Oxlint configuration
+- React 19 + TypeScript
+- Vite
+- React Router
+- Firebase (Authentication, database and Hosting)
+- QR code generation with `qrcode.react`
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
+## Run locally
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npm install
+npm run dev
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+Then open the local address Vite prints in your terminal.
+
+> Note: you will need your own Firebase project configuration to run the login, database and admin features locally.
+
+## What I learned
+
+- Building a complete product flow end to end: menu → cart → login → admin
+- Structuring a React + TypeScript codebase with components, types and utilities
+- Working with Firebase Authentication, database rules and hosting deployment
+- Designing an interface that stays simple for customers and manageable for admins
+
+## Author
+
+**Yash Bhardwaj** — Frontend Developer (React · TypeScript)
+[LinkedIn](https://www.linkedin.com/in/yash-bhardwaj-123646259) · [GitHub](https://github.com/yashbhardwaj-tech)
