@@ -1,32 +1,49 @@
-# React + TypeScript + Vite
+# Hotel Food Ordering Website
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+## Purpose
+A live food-ordering website used in production by one real restaurant, Hotel Rao Place. Customers order from home instead of waiting at the restaurant, and get free home delivery with Cash or UPI on delivery.
 
-Currently, two official plugins are available:
+**Live site:** https://ordering-website-364c9.web.app/
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Numbers
+- 1 real restaurant using it in production
+- 105 dishes in 11 categories
+- 20% discount on orders above Rs 300
+- Free home delivery, no customer account needed
 
-## React Compiler
+## Features
+- Menu with search and category filters
+- Cart (Your Tray) with quantity, subtotal and discount
+- Checkout with name, phone and delivery address
+- Admin panel with Firebase Google sign-in for managing menu and orders
+- Responsive design for mobile and desktop
+- Deployed on Firebase Hosting
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Tech stack
+- React 19 + TypeScript + Vite
+- React Router
+- Firebase (Authentication, database and Hosting)
+- qrcode.react
 
-## Expanding the Oxlint configuration
+## Architecture
+React frontend -> Firebase Authentication for admin -> Firebase database for menu/orders -> Firebase Hosting for deployment.
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+## Setup instructions
+```bash
+npm install
+npm run dev
 ```
+Open the local address Vite prints. You need your own Firebase project configuration for admin, database and hosting features.
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+## Screenshots
+See the live site for the current menu, tray and checkout screens.
+
+## Problems solved
+- Menu loading and category filtering for 105 dishes
+- Cart total and automatic 20% discount above Rs 300
+- Simple checkout without forcing customer login
+
+## Author
+Yash Bhardwaj - Frontend Developer (React, TypeScript)
+LinkedIn: https://www.linkedin.com/in/yash-bhardwaj-123646259
+GitHub: https://github.com/yashbhardwaj-tech
